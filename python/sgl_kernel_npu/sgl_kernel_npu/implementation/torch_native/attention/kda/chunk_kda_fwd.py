@@ -15,6 +15,7 @@ def _check_inputs(
     dt_bias,
     initial_state,
     cu_seqlens,
+    cu_seqlens_host,
     chunk_indices,
     layout,
     chunk_size,
@@ -104,7 +105,18 @@ def _check_inputs(
         check(cu_seqlens.numel() >= 2, "cu_seqlens must contain at least [0, T]")
         sequences = cu_seqlens.numel() - 1
         check(sequences <= 1024, "varlen supports at most 1024 sequences")
-        bounds = cu_seqlens.reshape(-1).tolist()
+        offsets = cu_seqlens
+        if cu_seqlens_host is not None:
+            check(
+                cu_seqlens_host.device.type == "cpu" and cu_seqlens_host.dtype == torch.int64,
+                "cu_seqlens_host must be a CPU int64 tensor",
+            )
+            check(
+                cu_seqlens_host.numel() == cu_seqlens.numel(),
+                "cu_seqlens_host must match cu_seqlens shape",
+            )
+            offsets = cu_seqlens_host
+        bounds = offsets.reshape(-1).tolist()
         check(bounds[0] == 0, "cu_seqlens[0] must be 0")
         check(
             bounds[-1] == tokens,
@@ -165,6 +177,7 @@ def chunk_kda_fwd(
     dt_bias: Optional[torch.Tensor] = None,
     initial_state: Optional[torch.Tensor] = None,
     cu_seqlens: Optional[torch.Tensor] = None,
+    cu_seqlens_host: Optional[torch.Tensor] = None,
     chunk_indices: Optional[torch.Tensor] = None,
     layout: str = "BSND",
     scale: float = 1.0,
@@ -192,6 +205,7 @@ def chunk_kda_fwd(
         dt_bias,
         initial_state,
         cu_seqlens,
+        cu_seqlens_host,
         chunk_indices,
         layout,
         chunk_size,

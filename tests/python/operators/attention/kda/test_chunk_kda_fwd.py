@@ -340,6 +340,29 @@ def test_input_rejections(name, value, message):
 
 
 @pytest.mark.extra_checks
+def test_host_sequence_boundaries():
+    from sgl_kernel_npu.operators.attention.kda import chunk_kda_fwd
+
+    impl = get_test_impls()[0]
+    require_test_impl(chunk_kda_fwd, impl)
+    kwargs = generate_data(
+        (1, 17, 1, 1, 16, 16, 64), boundaries=(0, 1, 17), outputs=False
+    )
+    # Two short sequences need two chunks; exercise a noncontiguous CPU mirror.
+    host = torch.tensor([0, -1, 1, -1, 17], dtype=torch.int64, device="cpu")[::2]
+    kwargs["output_h"] = True
+    reference = chunk_kda_fwd(**kwargs, impl=impl)
+    actual = chunk_kda_fwd(**kwargs, cu_seqlens_host=host, impl=impl)
+    assert actual[10].shape[1] == 2
+    for index in (0, 1, 10):
+        torch.testing.assert_close(actual[index], reference[index], rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="CPU int64"):
+        chunk_kda_fwd(**kwargs, cu_seqlens_host=host.int(), impl=impl)
+    with pytest.raises(RuntimeError, match="match cu_seqlens shape"):
+        chunk_kda_fwd(**kwargs, cu_seqlens_host=host[:1], impl=impl)
+
+
+@pytest.mark.extra_checks
 def test_inputs_and_return_layouts():
     from sgl_kernel_npu.operators.attention.kda import chunk_kda_fwd
 
