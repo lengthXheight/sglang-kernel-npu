@@ -363,6 +363,34 @@ def test_host_sequence_boundaries():
 
 
 @pytest.mark.extra_checks
+@pytest.mark.parametrize(
+    "boundaries,initial,output_h",
+    [
+        ((0, 128), True, True),
+        ((0, 129), True, True),
+        ((0, 0, 64, 64, 129, 129), True, False),
+        ((0, 0, 64, 64, 129, 129), False, False),
+    ],
+)
+def test_device_sequence_boundaries(boundaries, initial, output_h):
+    from sgl_kernel_npu.operators.attention.kda import chunk_kda_fwd
+
+    kwargs = generate_data(
+        (1, boundaries[-1], 2, 2, 128, 128, 64),
+        boundaries=boundaries,
+        initial=initial,
+        outputs=False,
+    )
+    kwargs["output_h"] = output_h
+    check_accuracy(
+        chunk_kda_fwd,
+        kwargs=kwargs,
+        standard=KDA_STANDARD,
+        result_transform=lambda outputs: (outputs[0], outputs[1], outputs[10]),
+    )
+
+
+@pytest.mark.extra_checks
 def test_inputs_and_return_layouts():
     from sgl_kernel_npu.operators.attention.kda import chunk_kda_fwd
 

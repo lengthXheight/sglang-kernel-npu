@@ -10,6 +10,7 @@
 
 #include "catlass/kda_gemm_coord.hpp"
 #include "../../../../chunk_kda_fwd_h_runtime_tiling.h"
+#include "../../../../chunk_kda_fwd_varlen.h"
 using namespace Catlass;
 
 #ifndef CATLASS_GEMM_SCHEDULER_KDA_FWD_H_HPP
@@ -125,6 +126,7 @@ struct BlockSchedulerKdaFwdH {
     AscendC::GlobalTensor<int64_t> gmSeqlen;
     AscendC::GlobalTensor<int64_t> gmNumSeq;
     AscendC::GlobalTensor<int64_t> gmNumChunks;
+    const __gm__ int64_t *devicePlan = nullptr;
 
     Arch::CrossCoreFlag cube1Done[PING_PONG_STAGES] = {0, 1};
     Arch::CrossCoreFlag vec1Done[PING_PONG_STAGES] = {2, 3};
@@ -155,6 +157,7 @@ struct BlockSchedulerKdaFwdH {
         storeFinalState = kdaFwdHTilingData->storeFinalState;
         numSeqWorkspaceOffset = kdaFwdHTilingData->numSeqWorkspaceOffset;
         numChunksWorkspaceOffset = kdaFwdHTilingData->numChunksWorkspaceOffset;
+        devicePlan = nullptr;
 
         InitRuntime(cu_seqlens, chunk_indices, user, coreIdx, coreNum);
     }
@@ -177,6 +180,7 @@ struct BlockSchedulerKdaFwdH {
         storeFinalState = tilingData.storeFinalState;
         numSeqWorkspaceOffset = tilingData.numSeqWorkspaceOffset;
         numChunksWorkspaceOffset = tilingData.numChunksWorkspaceOffset;
+        devicePlan = reinterpret_cast<const __gm__ int64_t *>(tilingData.devicePlan);
 
         InitRuntime(cu_seqlens, chunk_indices, user, coreIdx, coreNum);
     }
@@ -190,6 +194,13 @@ struct BlockSchedulerKdaFwdH {
 
         if (isVariedLen) {
             inputTokenBatch = tokenBatch;
+        }
+        if (devicePlan != nullptr) {
+            tokenBatch = static_cast<uint32_t>(devicePlan[optiling::kda_plan::ACTIVE_COUNT]);
+            batch = tokenBatch;
+            totalChunks = static_cast<uint32_t>(devicePlan[optiling::kda_plan::CHUNK_COUNT]);
+            totalTokens = seqlen;
+        } else if (isVariedLen) {
             uint32_t actualBatch = 0;
             int64_t chunkPrefix = 0;
             int64_t prevSeq = 0, currSeq;
@@ -242,8 +253,26 @@ struct BlockSchedulerKdaFwdH {
     }
 
     CATLASS_DEVICE
+    uint32_t GetStateSequenceIndex(uint32_t compactBatchIdx) const
+    {
+        if (devicePlan == nullptr) {
+            return compactBatchIdx;
+        }
+        return static_cast<uint32_t>(KdaVarlen::ActiveSequences(devicePlan, inputTokenBatch)[compactBatchIdx]);
+    }
+
+    CATLASS_DEVICE
     void ResolveVarlenSequence(uint32_t compactBatchIdx, KdaFwdHStream &stream)
     {
+        if (devicePlan != nullptr) {
+            const auto *prefix = KdaVarlen::SequenceChunkPrefix(devicePlan);
+            const uint32_t seq = GetStateSequenceIndex(compactBatchIdx);
+            stream.chunkOffset = static_cast<uint32_t>(prefix[seq]);
+            stream.batchChunks = static_cast<uint32_t>(prefix[seq + 1] - prefix[seq]);
+            stream.tokenOffset = static_cast<uint32_t>(gmSeqlen.GetValue(seq));
+            stream.batchTokens = static_cast<uint32_t>(gmSeqlen.GetValue(seq + 1) - stream.tokenOffset);
+            return;
+        }
         uint32_t actualBatch = 0;
         int64_t chunkPrefix = 0;
         int64_t prevSeq = 0;
@@ -288,6 +317,7 @@ struct BlockSchedulerKdaFwdH {
         newStream.tokenBatchIdx = isVariedLen ? newStream.batchIdx : 0;
         if (isVariedLen) {
             ResolveVarlenSequence(newStream.tokenBatchIdx, newStream);
+            newStream.batchIdx = GetStateSequenceIndex(newStream.tokenBatchIdx);
         } else {
             newStream.chunkOffset = 0;
             newStream.batchChunks = totalChunks;

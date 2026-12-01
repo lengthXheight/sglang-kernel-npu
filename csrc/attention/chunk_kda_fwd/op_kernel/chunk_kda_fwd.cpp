@@ -101,6 +101,10 @@ extern "C" __global__ __aicore__ void sgl_chunk_kda_fwd(GM_ADDR q, GM_ADDR k, GM
         tilingBuf[i] = gmTilingWords[i];
     }
     ChunkKdaFwdTilingData *tilingData = reinterpret_cast<ChunkKdaFwdTilingData *>(tilingBuf);
+    if (!KdaForward::ResolveDeviceBounds(cu_seqlens, chunk_indices, initial_state, final_state, userWorkspace,
+                                        *tilingData)) {
+        return;
+    }
 
     // Tiling key 2 is selected when chunk_size == 64 and K == V == 128; the
     // host encodes it implicitly through these shape fields, so dispatch on

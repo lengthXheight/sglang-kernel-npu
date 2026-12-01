@@ -145,6 +145,7 @@ public:
         this->Attr("store_kg").AttrType(REQUIRED).Bool();
         this->Attr("store_v_new").AttrType(REQUIRED).Bool();
         this->Attr("store_h").AttrType(REQUIRED).Bool();
+        this->Attr("boundary_mode").AttrType(OPTIONAL).Int(0);
         for (const auto *config : SGL_CANN_CONFIGS)
             this->AICore().AddConfig(config);
     }

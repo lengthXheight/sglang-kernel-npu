@@ -177,7 +177,10 @@ def chunk_kda_fwd(
         a_log: (HV,) float32 gate decay parameter, required when use_gate_in_kernel.
         dt_bias: (HV*K,) float32 gate bias.
         initial_state: (N, HV, K, V) [or (N, HV, V, K) when state_v_first] float32.
-        cu_seqlens: (N+1,) int64 varlen sequence boundaries.
+        cu_seqlens: (N+1,) int64 varlen sequence boundaries. With only device
+            boundaries and no chunk indices, AscendC can validate single-sequence
+            inputs and packed batches with ``output_h=False`` on device.
+            Invalid values on these paths are reported asynchronously.
         cu_seqlens_host: (N+1,) int64 CPU mirror of ``cu_seqlens``. Both
             implementations can size outputs and validate sequence boundaries
             from this tensor. It must exactly match the device tensor.

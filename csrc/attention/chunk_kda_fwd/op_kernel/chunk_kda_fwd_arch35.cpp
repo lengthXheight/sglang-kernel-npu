@@ -88,6 +88,10 @@ extern "C" __global__ __aicore__ void sgl_chunk_kda_fwd(GM_ADDR q, GM_ADDR k, GM
         tilingBuf[i] = gmTilingWords[i];
     }
     ChunkKdaFwdTilingData *tilingData = reinterpret_cast<ChunkKdaFwdTilingData *>(tilingBuf);
+    if (!KdaForward::ResolveDeviceBounds(cu_seqlens, chunk_indices, initial_state, final_state, userWorkspace,
+                                        *tilingData)) {
+        return;
+    }
 
     if (TILING_KEY_IS(1)) {
 #if !defined(TILING_KEY_VAR) || TILING_KEY_VAR == 1UL

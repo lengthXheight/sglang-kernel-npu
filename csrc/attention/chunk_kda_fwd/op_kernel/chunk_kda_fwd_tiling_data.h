@@ -15,6 +15,25 @@
 
 namespace optiling {
 
+enum class ChunkKdaBoundaryMode : int64_t {
+    HostExact = 0,
+    DeviceDense = 1,
+    DeviceVarlen = 2,
+};
+
+namespace kda_plan {
+constexpr int64_t CHUNK_COUNT = 0;
+constexpr int64_t ACTIVE_COUNT = 1;
+constexpr int64_t HEADER_WORDS = 2;
+constexpr int64_t CHUNK_WORDS = 3;
+
+constexpr int64_t Words(int64_t sequences, int64_t capacity)
+{
+    // Header, chunk prefix sums, active sequence IDs, and chunk triples.
+    return HEADER_WORDS + (sequences + 1) + sequences + capacity * CHUNK_WORDS;
+}
+}  // namespace kda_plan
+
 #pragma pack(push, 8)
 struct ChunkKdaFwdTilingData {
     int64_t batch;
@@ -27,6 +46,8 @@ struct ChunkKdaFwdTilingData {
     int64_t chunkSize;
     int64_t totalChunks;
     int64_t inputRank;
+    ChunkKdaBoundaryMode boundaryMode;
+    int64_t planWorkspaceOffset;
 
     float scale;
     float lowerBound;

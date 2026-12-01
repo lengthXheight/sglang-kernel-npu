@@ -356,6 +356,7 @@ public:
             propagatedH_.SetGlobalBuffer((__gm__ T *)propagatedH);
         }
         chunkIndicesAddr_ = reinterpret_cast<__gm__ int64_t *>(chunkIndices);
+        hasDevicePlan_ = tiling.boundaryMode == optiling::ChunkKdaBoundaryMode::DeviceVarlen;
         o_.SetGlobalBuffer((__gm__ OUT_T *)o);
         finalState_.SetGlobalBuffer((__gm__ float *)finalState);
         aqk_.SetGlobalBuffer((__gm__ float *)aqk);
@@ -561,11 +562,6 @@ private:
     __aicore__ inline uint64_t HOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t d, uint64_t r) const
     {
         return (((b * HV_ + hv) * NT_ + chunkIdx) * K_ + d) * V_ + r;
-    }
-
-    __aicore__ inline uint64_t WScratchOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t t, uint64_t d) const
-    {
-        return (((b * HV_ + hv) * NT_ + chunkIdx) * BT_ + t) * K_ + d;
     }
 
     __aicore__ inline uint64_t SolveScratchOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t slot) const
@@ -1104,7 +1100,7 @@ private:
     }
 #endif
 
-    __aicore__ inline void ComputePostWuCube(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start, uint64_t curT)
+    __aicore__ inline void ComputePostWuCube(uint64_t b, uint64_t hv, uint64_t start, uint64_t curT)
     {
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if (UsePostWuCubeArch35(curT)) {
@@ -1165,7 +1161,7 @@ private:
             auto tensorC = tla::MakeTensor(w_[KVOffset(b, hv, start, 0, K_)], layoutC, Catlass::Arch::PositionGM{});
 #else
             auto tensorC =
-                tla::MakeTensor(h_[WScratchOffset(b, hv, chunkIdx, 0, 0)], layoutC, Catlass::Arch::PositionGM{});
+                tla::MakeTensor(h_[KVOffset(b, hv, start, 0, K_)], layoutC, Catlass::Arch::PositionGM{});
 #endif
             auto blockA = GetTile(tensorA, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.k()));
             auto blockB = GetTile(tensorB, tla::MakeCoord(0, 0), tla::MakeShape(shape.k(), shape.n()));
@@ -1380,7 +1376,7 @@ private:
     }
 #endif
 
-    __aicore__ inline void CopyScratchWAndFinalizeKg(uint64_t b, uint64_t h, uint64_t hv, uint64_t chunkIdx,
+    __aicore__ inline void CopyScratchWAndFinalizeKg(uint64_t b, uint64_t h, uint64_t hv,
                                                      uint64_t start, uint64_t curT, uint64_t subBlockIdx,
                                                      uint64_t subBlockNum)
     {
@@ -1412,14 +1408,10 @@ private:
                 tileRows = maxRows;
             }
             uint64_t elemCount = tileRows * K_;
-#if !defined(__CCE_AICORE__) || __CCE_AICORE__ != 310
-            uint64_t scratchBase = WScratchOffset(b, hv, chunkIdx, tileRow, 0);
-#else
-            (void)chunkIdx;
-#endif
             uint64_t token = start + tileRow;
 
 #if !defined(__CCE_AICORE__) || __CCE_AICORE__ != 310
+            uint64_t scratchBase = KVOffset(b, hv, token, 0, K_);
             DataCopy(arena, h_[scratchBase], static_cast<uint32_t>(elemCount));
             SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
             WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
@@ -1595,7 +1587,7 @@ private:
             }
         } else {
             if (!KdaVarlen::ResolveChunkRange(cuSeqlensAddr_, chunkIndicesAddr_, N_, T_, BT_, flatChunk, seq, start,
-                                              end)) {
+                                              end, hasDevicePlan_)) {
                 return false;
             }
             b = 0;
@@ -1746,36 +1738,35 @@ private:
             } else {
                 ComputeTailWuVector(b, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
             }
-            CopyScratchWAndFinalizeKg(b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
+            CopyScratchWAndFinalizeKg(b, h, hv, start, curT, subBlockIdx, subBlockNum);
             return;
         }
         if (UseTypicalPostWuGate(curT)) {
             ComputeTypicalKg(b, h, hv, start, curT, subBlockIdx, subBlockNum);
             return;
         } else {
-            CopyScratchWAndFinalizeKg(b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
+            CopyScratchWAndFinalizeKg(b, h, hv, start, curT, subBlockIdx, subBlockNum);
         }
 #else
         Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE2>(syncDoneFlag_);
-        CopyScratchWAndFinalizeKg(b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
+        CopyScratchWAndFinalizeKg(b, h, hv, start, curT, subBlockIdx, subBlockNum);
 #endif
     }
 
-    __aicore__ inline void ProcessChunkPostAic(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start, uint64_t end)
+    __aicore__ inline void ProcessChunkPostAic(uint64_t b, uint64_t hv, uint64_t start, uint64_t end)
     {
         if constexpr (IsSameType<AKK_T, T>::value) {
-            ProcessChunkPostAicTyped(b, hv, chunkIdx, start, end);
+            ProcessChunkPostAicTyped(b, hv, start, end);
         }
     }
 
-    __aicore__ inline void ProcessChunkPostAicTyped(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start,
-                                                    uint64_t end)
+    __aicore__ inline void ProcessChunkPostAicTyped(uint64_t b, uint64_t hv, uint64_t start, uint64_t end)
     {
         uint64_t curT = end - start;
         if (curT == 0 || !UsePostWuCube(curT)) {
             return;
         }
-        ComputePostWuCube(b, hv, chunkIdx, start, curT);
+        ComputePostWuCube(b, hv, start, curT);
 #if !defined(__CCE_AICORE__) || __CCE_AICORE__ != 310
         Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(syncDoneFlag_);
 #endif
@@ -1842,7 +1833,7 @@ private:
             if (ResolveFlatChunk(task, seq, b, h, hv, chunkIdx, start, end)) {
                 (void)seq;
                 (void)h;
-                ProcessChunkPostAic(b, hv, chunkIdx, start, end);
+                ProcessChunkPostAic(b, hv, start, end);
             }
         }
     }
@@ -2014,6 +2005,7 @@ private:
     uint64_t usedCoreNum_ = 1;
     uint64_t solveCoreIdx_ = 0;
     __gm__ int64_t *chunkIndicesAddr_ = nullptr;
+    bool hasDevicePlan_ = false;
     __gm__ int64_t *cuSeqlensAddr_ = nullptr;
 };
 }  // namespace

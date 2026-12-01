@@ -197,6 +197,7 @@ public:
             propagatedH_.SetGlobalBuffer((__gm__ T *)propagatedH);
         }
         chunkIndicesAddr_ = reinterpret_cast<__gm__ int64_t *>(chunkIndices);
+        hasDevicePlan_ = tiling.boundaryMode == optiling::ChunkKdaBoundaryMode::DeviceVarlen;
         o_.SetGlobalBuffer((__gm__ OUT_T *)o);
         finalState_.SetGlobalBuffer((__gm__ float *)finalState);
         aqk_.SetGlobalBuffer((__gm__ float *)aqk);
@@ -1984,7 +1985,7 @@ private:
             }
         } else {
             if (!KdaVarlen::ResolveChunkRange(cuSeqlensAddr_, chunkIndicesAddr_, N_, T_, BT_, flatChunk, seq, start,
-                                              end)) {
+                                              end, hasDevicePlan_)) {
                 return false;
             }
             b = 0;
@@ -2262,7 +2263,7 @@ private:
             }
         } else {
             if (!KdaVarlen::ResolveChunkRange(cuSeqlensAddr_, chunkIndicesAddr_, N_, T_, BT_, flatChunk, seq, start,
-                                              end)) {
+                                              end, hasDevicePlan_)) {
                 return false;
             }
             b = 0;
@@ -2532,6 +2533,7 @@ private:
     uint64_t solveCoreIdx_ = 0;
     uint64_t activeSolveSlot_ = 0;
     __gm__ int64_t *chunkIndicesAddr_ = nullptr;
+    bool hasDevicePlan_ = false;
     __gm__ int64_t *cuSeqlensAddr_ = nullptr;
 };
 }  // namespace

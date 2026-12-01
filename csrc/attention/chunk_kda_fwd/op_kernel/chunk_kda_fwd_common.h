@@ -11,6 +11,7 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "chunk_kda_fwd_varlen.h"
 #include "kda_gate_cumsum_kernel.h"
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
 #include "arch35/chunk_kda_fwd_prepare_arch35.h"
@@ -83,10 +84,11 @@ struct FwdHTilingView {
     int64_t hWorkspaceOffset;
     int64_t numSeqWorkspaceOffset;
     int64_t numChunksWorkspaceOffset;
+    GM_ADDR devicePlan;
 };
 
 template <typename TilingData>
-__aicore__ inline FwdHTilingView MakeFwdHTiling(const TilingData &tiling)
+__aicore__ inline FwdHTilingView MakeFwdHTiling(const TilingData &tiling, GM_ADDR userWorkspace)
 {
     constexpr bool persistFwdHStateInFp32 = true;
     return {
@@ -108,12 +110,113 @@ __aicore__ inline FwdHTilingView MakeFwdHTiling(const TilingData &tiling)
         tiling.hWorkspaceOffset,
         tiling.numSeqWorkspaceOffset,
         tiling.numChunksWorkspaceOffset,
+        tiling.boundaryMode == optiling::ChunkKdaBoundaryMode::DeviceVarlen ? userWorkspace + tiling.planWorkspaceOffset
+                                                                          : nullptr,
     };
 }
 
 __aicore__ inline GM_ADDR ResolveStorage(GM_ADDR output, GM_ADDR userWorkspace, int64_t offset, bool storeOutput)
 {
     return storeOutput ? output : userWorkspace + offset;
+}
+
+template <typename TilingData>
+__aicore__ inline void WriteEmptySequenceStates(GM_ADDR initialState, GM_ADDR finalState,
+                                                const __gm__ int64_t *prefix, const TilingData &tiling)
+{
+    constexpr uint32_t TILE_ELEMENTS = 1024;
+    const uint32_t workers = GetBlockNum() * GetSubBlockNum();
+    const int64_t elements = tiling.vHeadNum * tiling.kHeadDim * tiling.vHeadDim;
+    GlobalTensor<float> input, output;
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(finalState));
+    if (tiling.hasInitialState) {
+        input.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(initialState));
+    }
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, TILE_ELEMENTS * sizeof(float));
+    auto local = buffer.Get<float>();
+    for (int64_t seq = GetBlockIdx(); seq < tiling.seqNum; seq += workers) {
+        if (prefix[seq] != prefix[seq + 1]) {
+            continue;
+        }
+        for (int64_t offset = 0; offset < elements; offset += TILE_ELEMENTS) {
+            const uint32_t count = static_cast<uint32_t>(
+                elements - offset < TILE_ELEMENTS ? elements - offset : TILE_ELEMENTS);
+            const int64_t base = seq * elements + offset;
+            if (tiling.hasInitialState) {
+                DataCopy(local, input[base], count);
+            } else {
+                Duplicate(local, 0.0f, count);
+            }
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(output[base], local, count);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
+template <typename TilingData>
+__aicore__ inline bool ResolveDeviceBounds(GM_ADDR &cuSeqlens, GM_ADDR &chunkIndices, GM_ADDR initialState,
+                                           GM_ADDR finalState, GM_ADDR userWorkspace, TilingData &tiling)
+{
+    using optiling::ChunkKdaBoundaryMode;
+    using namespace optiling::kda_plan;
+    if (tiling.boundaryMode == ChunkKdaBoundaryMode::HostExact) {
+        return true;
+    }
+    const bool isDense = tiling.boundaryMode == ChunkKdaBoundaryMode::DeviceDense;
+    auto planAddress = userWorkspace + tiling.planWorkspaceOffset;
+    auto planValues = reinterpret_cast<__gm__ int64_t *>(planAddress);
+    GlobalTensor<int64_t> plan;
+    plan.SetGlobalBuffer(planValues);
+    bool isPlanner = false;
+    if ASCEND_IS_AIV {
+        isPlanner = GetBlockIdx() == 0 && GetSubBlockIdx() == 0;
+        if (isPlanner) {
+            GlobalTensor<int64_t> bounds;
+            bounds.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cuSeqlens));
+            DataCacheCleanAndInvalid<int64_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(bounds);
+            PipeBarrier<PIPE_ALL>();
+            int64_t chunks = -1;
+            if (bounds.GetValue(0) == 0) {
+                if (isDense) {
+                    chunks = bounds.GetValue(1) == tiling.seqlen ? tiling.totalChunks : -1;
+                } else {
+                    chunks = KdaVarlen::BuildChunkPlan(bounds, plan, tiling.seqNum, tiling.seqlen,
+                                                      tiling.chunkSize, tiling.totalChunks);
+                }
+            }
+            plan.SetValue(CHUNK_COUNT, chunks);
+            PipeBarrier<PIPE_ALL>();
+            DataCacheCleanAndInvalid<int64_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(plan);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+    SyncAll<false>();
+    DataCacheCleanAndInvalid<int64_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(plan);
+    PipeBarrier<PIPE_ALL>();
+    const int64_t chunks = plan.GetValue(CHUNK_COUNT);
+    if (chunks <= 0) {
+        // All cores have passed the barrier and will skip the compute pipeline.
+        if (isPlanner) {
+            Trap();
+        }
+        return false;
+    }
+    tiling.totalChunks = chunks;
+    if (isDense) {
+        cuSeqlens = nullptr;
+        return true;
+    }
+    // The device path passes chunk triples in place of the optional index pairs.
+    chunkIndices = planAddress + KdaVarlen::ChunkEntryOffset(tiling.seqNum) * sizeof(int64_t);
+    if ASCEND_IS_AIV {
+        if (tiling.storeFinalState && plan.GetValue(ACTIVE_COUNT) < tiling.seqNum) {
+            WriteEmptySequenceStates(initialState, finalState, KdaVarlen::SequenceChunkPrefix(planValues), tiling);
+        }
+    }
+    return true;
 }
 
 template <typename TilingData>
@@ -220,7 +323,7 @@ __aicore__ inline void RunFwdH(GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR 
                                const ChunkKdaFwdAddresses &addresses, GM_ADDR userWorkspace, const TilingData &tiling)
 {
     using FwdHKernel = Catlass::Gemm::Kernel::KdaFwdHKernel<T, float, float, float, TileShapes, true, false, true>;
-    const auto fwdHTiling = MakeFwdHTiling(tiling);
+    const auto fwdHTiling = MakeFwdHTiling(tiling, userWorkspace);
     FwdHKernel stateOp;
     stateOp.InitFromData(addresses.kg, addresses.w, addresses.u, addresses.gk, addresses.gk, initialState, cuSeqlens,
                          chunkIndices, addresses.h, addresses.vNew, addresses.finalState, fwdHTiling,

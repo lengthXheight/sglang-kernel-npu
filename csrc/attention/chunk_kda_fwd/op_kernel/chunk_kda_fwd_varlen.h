@@ -10,14 +10,86 @@
 
 #pragma once
 
+#include "chunk_kda_fwd_tiling_data.h"
 #include "kernel_operator.h"
 
 namespace KdaVarlen {
 
+__aicore__ inline int64_t ActiveSequenceOffset(int64_t sequences)
+{
+    return optiling::kda_plan::HEADER_WORDS + sequences + 1;
+}
+
+__aicore__ inline int64_t ChunkEntryOffset(int64_t sequences)
+{
+    return ActiveSequenceOffset(sequences) + sequences;
+}
+
+__aicore__ inline const __gm__ int64_t *SequenceChunkPrefix(const __gm__ int64_t *plan)
+{
+    return plan + optiling::kda_plan::HEADER_WORDS;
+}
+
+__aicore__ inline const __gm__ int64_t *ActiveSequences(const __gm__ int64_t *plan, int64_t sequences)
+{
+    return plan + ActiveSequenceOffset(sequences);
+}
+
+__aicore__ inline int64_t BuildChunkPlan(const AscendC::GlobalTensor<int64_t> &bounds,
+                                        AscendC::GlobalTensor<int64_t> &plan,
+                                        int64_t sequences, int64_t tokens, int64_t chunkSize, int64_t capacity)
+{
+    using namespace optiling::kda_plan;
+    const int64_t prefix = HEADER_WORDS;
+    const int64_t active = ActiveSequenceOffset(sequences);
+    const int64_t entries = ChunkEntryOffset(sequences);
+    int64_t chunks = 0;
+    int64_t activeCount = 0;
+    int64_t begin = 0;
+    plan.SetValue(prefix, 0);
+    for (int64_t seq = 0; seq < sequences; ++seq) {
+        const int64_t end = bounds.GetValue(seq + 1);
+        if (end < begin || end > tokens) {
+            return -1;
+        }
+        if (begin < end) {
+            plan.SetValue(active + activeCount, seq);
+            ++activeCount;
+        }
+        for (int64_t token = begin; token < end;) {
+            if (chunks == capacity) {
+                return -1;
+            }
+            const int64_t remaining = end - token;
+            const int64_t count = remaining < chunkSize ? remaining : chunkSize;
+            const int64_t entry = entries + chunks * CHUNK_WORDS;
+            plan.SetValue(entry, seq);
+            plan.SetValue(entry + 1, token);
+            plan.SetValue(entry + 2, count);
+            ++chunks;
+            token += count;
+        }
+        plan.SetValue(prefix + seq + 1, chunks);
+        begin = end;
+    }
+    if (begin != tokens) {
+        return -1;
+    }
+    plan.SetValue(ACTIVE_COUNT, activeCount);
+    return chunks;
+}
+
 __aicore__ inline bool ResolveChunkRange(const __gm__ int64_t *cuSeqlens, const __gm__ int64_t *chunkIndices,
                                          uint64_t seqNum, uint64_t totalTokens, uint64_t chunkSize, uint64_t flatChunk,
-                                         uint64_t &seq, uint64_t &start, uint64_t &end)
+                                         uint64_t &seq, uint64_t &start, uint64_t &end, bool hasDevicePlan)
 {
+    if (hasDevicePlan) {
+        const uint64_t entry = flatChunk * optiling::kda_plan::CHUNK_WORDS;
+        seq = static_cast<uint64_t>(chunkIndices[entry]);
+        start = static_cast<uint64_t>(chunkIndices[entry + 1]);
+        end = start + static_cast<uint64_t>(chunkIndices[entry + 2]);
+        return true;
+    }
     if (cuSeqlens == nullptr || chunkSize == 0) {
         return false;
     }

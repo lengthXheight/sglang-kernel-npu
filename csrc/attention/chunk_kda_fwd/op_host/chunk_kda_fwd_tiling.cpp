@@ -129,9 +129,8 @@ static void ComputeChunkKdaFwdTilingData(int64_t batch, int64_t seqlen, int64_t 
 
     td.postWuScratchOffset = AlignWorkspace(cursor);
     if (!arch35Options.fusePostWu && !arch35Options.fusePostWuIntoFwdH) {
-        // PostWU addresses W scratch by padded chunk index, not packed token index.
-        const uint64_t paddedTokenHeads = static_cast<uint64_t>(batch) * hvNum * totalChunks * chunkSize;
-        cursor = td.postWuScratchOffset + paddedTokenHeads * kDim * sizeof(float);
+        // The FP32 W scratch and the A5 BF16 W seed both use packed token indices.
+        cursor = td.postWuScratchOffset + tokenHeads * kDim * sizeof(float);
     }
 
     td.fwdHWorkspaceBaseOffset = AlignWorkspace(cursor);
@@ -181,6 +180,7 @@ static ge::graphStatus TilingChunkKdaFwd(gert::TilingContext *context)
     const auto *store_kg = attrs->GetBool(20);
     const auto *store_v_new = attrs->GetBool(21);
     const auto *store_h = attrs->GetBool(22);
+    const auto *boundary_mode = attrs->GetInt(23);
     if (!batch || !seqlen || !q_heads || !v_heads || !k_dim || !v_dim || !chunk_size || !seq_num || !total_chunks ||
         !input_rank || !scale || !lower_bound || !sequence_major || !safe_gate || !use_gate_in_kernel ||
         !store_final_state || !store_gk || !store_w || !store_u || !store_qg || !store_kg || !store_v_new || !store_h)
@@ -188,7 +188,18 @@ static ge::graphStatus TilingChunkKdaFwd(gert::TilingContext *context)
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     const uint32_t physicalCoreNum = std::max<uint32_t>(platform.GetCoreNumAic(), 1);
     const bool isAscend950 = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
-    const bool isVarLen = context->GetOptionalInputDesc(8) != nullptr;
+    const auto mode = boundary_mode ? static_cast<ChunkKdaBoundaryMode>(*boundary_mode)
+                                    : ChunkKdaBoundaryMode::HostExact;
+    const bool hasBounds = context->GetOptionalInputDesc(8) != nullptr;
+    const bool isDeviceDense = mode == ChunkKdaBoundaryMode::DeviceDense;
+    const bool isDeviceVarlen = mode == ChunkKdaBoundaryMode::DeviceVarlen;
+    if (mode != ChunkKdaBoundaryMode::HostExact &&
+        (!hasBounds || *batch != 1 || context->GetOptionalInputDesc(9) != nullptr ||
+         (!isDeviceDense && !isDeviceVarlen) || (isDeviceDense && *seq_num != 1) ||
+         (isDeviceVarlen && (*seq_num <= 1 || *store_h)))) {
+        return ge::GRAPH_FAILED;
+    }
+    const bool isVarLen = hasBounds && !isDeviceDense;
     const bool hasALog = context->GetOptionalInputDesc(5) != nullptr;
     const bool hasDtBias = context->GetOptionalInputDesc(6) != nullptr;
     const bool hasInitialState = context->GetOptionalInputDesc(7) != nullptr;
@@ -210,7 +221,14 @@ static ge::graphStatus TilingChunkKdaFwd(gert::TilingContext *context)
                                  *store_final_state, *store_gk, *store_w, *store_u, *store_qg, *store_kg, *store_v_new,
                                  *store_h, blockDim, options, betaDataType, td);
     const uint64_t tokenHeads = static_cast<uint64_t>(*batch) * *v_heads * *seqlen;
-    const uint64_t userWorkspace = td.outputScratchOffset + 2 * tokenHeads * *v_dim * sizeof(float);
+    uint64_t userWorkspace = td.outputScratchOffset + 2 * tokenHeads * *v_dim * sizeof(float);
+    td.boundaryMode = mode;
+    if (mode != ChunkKdaBoundaryMode::HostExact) {
+        td.planWorkspaceOffset = AlignWorkspace(userWorkspace);
+        const int64_t planWords =
+            isDeviceVarlen ? kda_plan::Words(*seq_num, *total_chunks) : kda_plan::HEADER_WORDS;
+        userWorkspace = td.planWorkspaceOffset + planWords * sizeof(int64_t);
+    }
     auto *workspace = context->GetWorkspaceSizes(1);
     auto *raw = context->GetRawTilingData();
     if (!workspace || !raw || raw->GetCapacity() < sizeof(td)) return ge::GRAPH_FAILED;

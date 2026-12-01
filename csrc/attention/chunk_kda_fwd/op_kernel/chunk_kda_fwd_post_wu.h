@@ -185,6 +185,7 @@ public:
             propagatedH_.SetGlobalBuffer((__gm__ T *)propagatedH);
         }
         chunkIndicesAddr_ = reinterpret_cast<__gm__ int64_t *>(chunkIndices);
+        hasDevicePlan_ = tiling.boundaryMode == optiling::ChunkKdaBoundaryMode::DeviceVarlen;
         o_.SetGlobalBuffer((__gm__ OUT_T *)o);
         finalState_.SetGlobalBuffer((__gm__ float *)finalState);
         aqk_.SetGlobalBuffer((__gm__ float *)aqk);
@@ -289,11 +290,6 @@ private:
     __aicore__ inline uint64_t HOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t d, uint64_t r) const
     {
         return (((b * HV_ + hv) * NT_ + chunkIdx) * K_ + d) * V_ + r;
-    }
-
-    __aicore__ inline uint64_t WScratchOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t t, uint64_t d) const
-    {
-        return (((b * HV_ + hv) * NT_ + chunkIdx) * BT_ + t) * K_ + d;
     }
 
     __aicore__ inline uint64_t SolveScratchOffset(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t slot) const
@@ -515,7 +511,7 @@ private:
                K_ % 16 == 0 && V_ % 16 == 0;
     }
 
-    __aicore__ inline void ComputePostWuCube(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start, uint64_t curT)
+    __aicore__ inline void ComputePostWuCube(uint64_t b, uint64_t hv, uint64_t start, uint64_t curT)
     {
         using ElementA = AKK_T;
         using ElementB = T;
@@ -552,7 +548,7 @@ private:
             auto tensorB =
                 tla::MakeTensor(preparedQG_[KVOffset(b, hv, start, 0, K_)], layoutB, Catlass::Arch::PositionGM{});
             auto tensorC =
-                tla::MakeTensor(h_[WScratchOffset(b, hv, chunkIdx, 0, 0)], layoutC, Catlass::Arch::PositionGM{});
+                tla::MakeTensor(h_[KVOffset(b, hv, start, 0, K_)], layoutC, Catlass::Arch::PositionGM{});
             auto blockA = GetTile(tensorA, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.k()));
             auto blockB = GetTile(tensorB, tla::MakeCoord(0, 0), tla::MakeShape(shape.k(), shape.n()));
             auto blockC = GetTile(tensorC, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
@@ -587,7 +583,7 @@ private:
         }
     }
 
-    __aicore__ inline void CopyScratchWAndFinalizeKg(uint64_t b, uint64_t h, uint64_t hv, uint64_t chunkIdx,
+    __aicore__ inline void CopyScratchWAndFinalizeKg(uint64_t b, uint64_t h, uint64_t hv,
                                                      uint64_t start, uint64_t curT, uint64_t subBlockIdx,
                                                      uint64_t subBlockNum, bool copyScratchW)
     {
@@ -622,7 +618,7 @@ private:
             uint64_t token = start + tileRow;
 
             if (copyScratchW) {
-                uint64_t scratchBase = WScratchOffset(b, hv, chunkIdx, tileRow, 0);
+                uint64_t scratchBase = KVOffset(b, hv, token, 0, K_);
                 DataCopy(arena, h_[scratchBase], static_cast<uint32_t>(elemCount));
                 SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
                 WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
@@ -763,7 +759,7 @@ private:
             }
         } else {
             if (!KdaVarlen::ResolveChunkRange(cuSeqlensAddr_, chunkIndicesAddr_, N_, T_, BT_, flatChunk, seq, start,
-                                              end)) {
+                                              end, hasDevicePlan_)) {
                 return false;
             }
             b = 0;
@@ -773,7 +769,7 @@ private:
         return start < end;
     }
 
-    __aicore__ inline void ProcessChunkPostAiv(uint64_t b, uint64_t h, uint64_t hv, uint64_t chunkIdx, uint64_t start,
+    __aicore__ inline void ProcessChunkPostAiv(uint64_t b, uint64_t h, uint64_t hv, uint64_t start,
                                                uint64_t end, uint64_t subBlockIdx, uint64_t subBlockNum)
     {
         uint64_t curT = end - start;
@@ -782,22 +778,21 @@ private:
         }
         if (curT < BT_) {
             ComputeTailWuVector(b, hv, start, curT, subBlockIdx, subBlockNum);
-            CopyScratchWAndFinalizeKg(b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum, false);
+            CopyScratchWAndFinalizeKg(b, h, hv, start, curT, subBlockIdx, subBlockNum, false);
             return;
         }
         Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE2>(syncDoneFlag_);
-        CopyScratchWAndFinalizeKg(b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum, true);
+        CopyScratchWAndFinalizeKg(b, h, hv, start, curT, subBlockIdx, subBlockNum, true);
     }
 
-    __aicore__ inline void ProcessChunkPostAic(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start, uint64_t end)
+    __aicore__ inline void ProcessChunkPostAic(uint64_t b, uint64_t hv, uint64_t start, uint64_t end)
     {
         if constexpr (IsSameType<AKK_T, T>::value) {
-            ProcessChunkPostAicTyped(b, hv, chunkIdx, start, end);
+            ProcessChunkPostAicTyped(b, hv, start, end);
         }
     }
 
-    __aicore__ inline void ProcessChunkPostAicTyped(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start,
-                                                    uint64_t end)
+    __aicore__ inline void ProcessChunkPostAicTyped(uint64_t b, uint64_t hv, uint64_t start, uint64_t end)
     {
         uint64_t curT = end - start;
         if (curT == 0 || !UsePostWuCube(curT)) {
@@ -806,7 +801,7 @@ private:
         if (curT < BT_) {
             return;
         }
-        ComputePostWuCube(b, hv, chunkIdx, start, curT);
+        ComputePostWuCube(b, hv, start, curT);
         Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(syncDoneFlag_);
     }
 
@@ -833,7 +828,7 @@ private:
             uint64_t end = 0;
             if (ResolveFlatChunk(task, seq, b, h, hv, chunkIdx, start, end)) {
                 (void)seq;
-                ProcessChunkPostAiv(b, h, hv, chunkIdx, start, end, subBlockIdx, subBlockNum);
+                ProcessChunkPostAiv(b, h, hv, start, end, subBlockIdx, subBlockNum);
             }
         }
     }
@@ -856,7 +851,7 @@ private:
             if (ResolveFlatChunk(task, seq, b, h, hv, chunkIdx, start, end)) {
                 (void)seq;
                 (void)h;
-                ProcessChunkPostAic(b, hv, chunkIdx, start, end);
+                ProcessChunkPostAic(b, hv, start, end);
             }
         }
     }
@@ -921,6 +916,7 @@ private:
     uint64_t usedCoreNum_ = 1;
     uint64_t solveCoreIdx_ = 0;
     __gm__ int64_t *chunkIndicesAddr_ = nullptr;
+    bool hasDevicePlan_ = false;
     __gm__ int64_t *cuSeqlensAddr_ = nullptr;
 };
 }  // namespace

@@ -10,7 +10,9 @@
 
 #include "aclnn_runtime.h"
 #include "aclnn_sgl_chunk_kda_fwd.h"
+#include "op_kernel/chunk_kda_fwd_tiling_data.h"
 #include "sequence_boundaries.h"
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <torch/library.h>
@@ -194,13 +196,30 @@ chunk_kda_fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, con
                 "chunk_kda_fwd: K/V must be multiples of 16, K <= 256 and V <= 256");
     TORCH_CHECK(SameShape(q, k) && q.dim() == k.dim(), "chunk_kda_fwd: q and k must have identical shape");
     TORCH_CHECK(info.seqlen > 0, "chunk_kda_fwd: invalid sequence length");
+    using optiling::ChunkKdaBoundaryMode;
+    auto boundaryMode = ChunkKdaBoundaryMode::HostExact;
     if (cuSeqlens.has_value() && cuSeqlens->defined()) {
         TORCH_CHECK(cuSeqlens->scalar_type() == at::kLong, "chunk_kda_fwd: cu_seqlens must be int64");
         TORCH_CHECK(cuSeqlens->numel() >= 2, "chunk_kda_fwd: cu_seqlens must contain at least [0, T]");
         TORCH_CHECK(!isRank3 || info.batch == 1, "chunk_kda_fwd: rank4 varlen requires B=1");
         info.seqNum = cuSeqlens->numel() - 1;
         TORCH_CHECK(info.seqNum <= MAX_KDA_VARLEN_SEQUENCES, "chunk_kda_fwd: varlen supports at most 1024 sequences");
-        info.totalChunks = sgl_kda::CountVarlenChunks(*cuSeqlens, cuSeqlensHost, info.seqlen, chunkSize);
+        const bool hasHostBounds = cuSeqlensHost.has_value() && cuSeqlensHost->defined();
+        const bool hasChunkIndices = chunkIndices.has_value() && chunkIndices->defined();
+        const bool canUseDeviceBounds = info.batch == 1 && !hasHostBounds && !hasChunkIndices &&
+                                        q.device().type() == c10::DeviceType::PrivateUse1 &&
+                                        cuSeqlens->device() == q.device();
+        if (canUseDeviceBounds && info.seqNum == 1) {
+            boundaryMode = ChunkKdaBoundaryMode::DeviceDense;
+            info.totalChunks = (info.seqlen - 1) / chunkSize + 1;
+        } else if (canUseDeviceBounds && !outputH) {
+            boundaryMode = ChunkKdaBoundaryMode::DeviceVarlen;
+            // Each nonempty sequence uses one token before each additional chunk costs chunkSize tokens.
+            const int64_t maxNonEmpty = std::min(info.seqNum, info.seqlen);
+            info.totalChunks = maxNonEmpty + (info.seqlen - maxNonEmpty) / chunkSize;
+        } else {
+            info.totalChunks = sgl_kda::CountVarlenChunks(*cuSeqlens, cuSeqlensHost, info.seqlen, chunkSize);
+        }
     } else {
         info.seqNum = info.batch;
         info.totalChunks = (info.seqlen - 1) / chunkSize + 1;
@@ -383,7 +402,8 @@ chunk_kda_fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, con
                       desc7.get(), desc8.get(), desc9.get(), info.batch, info.seqlen, info.hNum, info.hvNum, info.kDim,
                       info.vDim, chunkSize, info.seqNum, info.totalChunks, info.isRank3 ? 3 : 4, scale, lowerBound,
                       parsedLayout == KdaFwdLayout::BSND, safeGate, useGateInKernel, storeFinalState, storeGk, storeW,
-                      storeU, storeQG, storeKg, storeVNew, storeH, desc10.get(), desc11.get(), desc12.get(),
+                      storeU, storeQG, storeKg, storeVNew, storeH, static_cast<int64_t>(boundaryMode),
+                      desc10.get(), desc11.get(), desc12.get(),
                       desc13.get(), desc14.get(), desc15.get(), desc16.get(), desc17.get(), desc18.get(), desc19.get(),
                       desc20.get(), &workspaceSize, &executor) == ACL_SUCCESS,
                 "aclnnSglChunkKdaFwdGetWorkspaceSize failed: ", aclGetRecentErrMsg());
